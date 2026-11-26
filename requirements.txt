@@ -1,0 +1,8 @@
+# Exact versions this app was built and tested with (Python 3.9 locally;
+# also supported on Streamlit Community Cloud's Python 3.12).
+streamlit==1.50.0
+pandas==2.3.3
+altair==5.5.0
+
+# Only needed to run the tests (pytest -q); harmless on the deployed app.
+pytest==8.4.2

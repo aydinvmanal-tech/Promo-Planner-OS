@@ -9,13 +9,22 @@ Run with:  streamlit run app.py
 
 from __future__ import annotations
 
+import json
 from typing import Optional
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from promo_math import PromoInputs, PromoResult, evaluate_promo, incremental_profit_at_lift
+from promo_math import (
+    MAX_DISCOUNT,
+    PromoInputs,
+    PromoResult,
+    discount_profit_curve,
+    evaluate_promo,
+    find_best_discount,
+    incremental_profit_at_lift,
+)
 
 # ---------------------------------------------------------------------------
 # Constants: colors, example products, retailers
@@ -95,6 +104,23 @@ def esc(text: str) -> str:
     return text.replace("$", "&#36;")
 
 
+def inline(df: pd.DataFrame) -> alt.Data:
+    """Embed a table's rows directly inside the chart.
+
+    By default Streamlit sends chart data separately from the chart's design.
+    In this Streamlit version that separate data goes missing when an input
+    changes, which leaves the chart blank. Inline data travels with the chart,
+    so every update is complete. (Our charts are at most a few hundred points.)
+    The JSON round-trip turns numpy numbers into plain Python numbers.
+    """
+    return alt.Data(values=json.loads(df.to_json(orient="records")))
+
+
+def show_chart(target, chart) -> None:
+    """Draw a chart full-width in the given place (page or column)."""
+    target.altair_chart(chart, use_container_width=True)
+
+
 # ---------------------------------------------------------------------------
 # Page setup and light CSS polish
 # ---------------------------------------------------------------------------
@@ -111,6 +137,8 @@ st.markdown(
       .pp-verdict {{ border-radius: 10px; padding: 1.3rem 1.6rem; margin-bottom: 1.4rem; }}
       .pp-verdict .big {{ font-size: 1.55rem; font-weight: 700; line-height: 1.3; }}
       .pp-verdict .small {{ font-size: 1rem; margin-top: 0.35rem; opacity: 0.9; }}
+      .pp-verdict.compact {{ padding: 1rem 1.4rem; }}
+      .pp-verdict.compact .big {{ font-size: 1.2rem; }}
       .pp-card {{ border: 1px solid {GRID}; border-radius: 10px; padding: 0.9rem 1rem;
                  background: #FFFFFF; min-height: 118px; }}
       .pp-card .lbl {{ font-size: 0.72rem; color: {MUTED}; text-transform: uppercase;
@@ -365,14 +393,14 @@ x_enc = alt.X(
 )
 y_axis = alt.Axis(format="$,.0f", title="Profit vs. no promo")
 
-gain_area = alt.Chart(curve).mark_area(color=GREEN, opacity=0.10).encode(x=x_enc, y=alt.Y("gain:Q", axis=y_axis))
-loss_area = alt.Chart(curve).mark_area(color=RED, opacity=0.10).encode(x=x_enc, y="loss:Q")
-line = alt.Chart(curve).mark_line(color=NAVY, strokeWidth=2.5).encode(
+gain_area = alt.Chart(inline(curve)).mark_area(color=GREEN, opacity=0.10).encode(x=x_enc, y=alt.Y("gain:Q", axis=y_axis))
+loss_area = alt.Chart(inline(curve)).mark_area(color=RED, opacity=0.10).encode(x=x_enc, y="loss:Q")
+line = alt.Chart(inline(curve)).mark_line(color=NAVY, strokeWidth=2.5).encode(
     x=x_enc, y="profit:Q",
     tooltip=[alt.Tooltip("lift_label:N", title="Sales lift"),
              alt.Tooltip("profit:Q", title="Profit vs. no promo", format="$,.0f")],
 )
-zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color=MUTED, strokeDash=[4, 4]).encode(y="y:Q")
+zero = alt.Chart(inline(pd.DataFrame({"y": [0]}))).mark_rule(color=MUTED, strokeDash=[4, 4]).encode(y="y:Q")
 
 markers = [{"lift_pct": res.lift * 100, "profit": res.incremental_profit,
             "label": f"Projected: {pct(res.lift)}", "color": GREEN if good else RED}]
@@ -381,9 +409,9 @@ if res.break_even_lift is not None and res.break_even_lift * 100 <= x_max:
                     "label": f"Break-even: {pct(res.break_even_lift)}", "color": ACCENT})
 mk = pd.DataFrame(markers)
 
-points = alt.Chart(mk).mark_point(size=140, filled=True, opacity=1).encode(
+points = alt.Chart(inline(mk)).mark_point(size=140, filled=True, opacity=1).encode(
     x="lift_pct:Q", y="profit:Q", color=alt.Color("color:N", scale=None))
-labels = alt.Chart(mk).mark_text(align="right", dx=-10, dy=-14, fontSize=13, fontWeight="bold").encode(
+labels = alt.Chart(inline(mk)).mark_text(align="right", dx=-10, dy=-14, fontSize=13, fontWeight="bold").encode(
     x="lift_pct:Q", y="profit:Q", text="label:N", color=alt.Color("color:N", scale=None))
 
 chart = (
@@ -393,9 +421,147 @@ chart = (
                     labelFontSize=12, titleFontSize=13)
     .configure_view(strokeWidth=0)
 )
-st.altair_chart(chart, use_container_width=True)
+show_chart(st, chart)
 if res.break_even_lift is not None and res.break_even_lift * 100 > x_max:
     st.caption(f"Break-even ({pct(res.break_even_lift)}) is beyond the right edge of the chart.")
+
+
+# ---------------------------------------------------------------------------
+# 3b. Best discount finder
+# ---------------------------------------------------------------------------
+# Try every discount from 0% to 60% with all other sidebar assumptions fixed.
+# All the math is in promo_math.find_best_discount(); this only displays it.
+
+st.markdown("### What discount should we run?")
+st.caption("Profit vs. no promo at every discount from 0% to 60%, holding all other "
+           "sidebar assumptions fixed.")
+
+sweep = find_best_discount(inp)
+cur_disc = inp.discount
+lo, hi = sweep.break_even_low, sweep.break_even_high
+
+# Headline: best discount and where profit runs out, or a plain "none".
+if status == "neutral":
+    f_head = "Enter baseline sales to find the best discount."
+    f_detail = "Baseline units per week is zero, so no discount changes anything."
+elif sweep.any_profitable:
+    f_head = (f"Best discount: {pct(sweep.best_discount)} "
+              f"({signed_money(sweep.best_profit)} vs. no promo).")
+    below = lo is not None and lo > 0
+    above = hi is not None and hi < MAX_DISCOUNT - 1e-9
+    if below and above:
+        f_head += f" Anything below {pct(lo)} or above {pct(hi)} loses money."
+    elif below:
+        f_head += f" Anything below {pct(lo)} loses money."
+    elif above:
+        f_head += f" Anything above {pct(hi)} loses money."
+    else:
+        f_head += f" Every discount up to {pct(MAX_DISCOUNT)} beats running no promo."
+    f_detail = (f"Your current promo ({pct(cur_disc)} off) earns "
+                f"{signed_money(res.incremental_profit)} vs. no promo.")
+else:
+    f_head = "At these assumptions, no discount beats running no promo."
+    if inp.elasticity == 0:
+        f_detail = ("Shoppers don't react to price (elasticity 0.0), so every discount "
+                    "just gives money away.")
+    elif inp.fixed_cost > 0 and sweep.best_profit + inp.fixed_cost > 0:
+        f_detail = (f"The best discount ({pct(sweep.best_discount)}) earns "
+                    f"{money(sweep.best_profit + inp.fixed_cost)} before the "
+                    f"{money(inp.fixed_cost)} fixed promo cost, which isn't enough to cover it.")
+    else:
+        f_detail = "The extra sales never make up for the discount given away."
+
+f_status = "neutral" if status == "neutral" else ("good" if sweep.any_profitable else "bad")
+f_color, f_tint = {"good": (GREEN, "#E8F6EF"), "bad": (RED, "#FCECEC"),
+                   "neutral": (MUTED, "#F3F5F9")}[f_status]
+st.markdown(
+    esc(f"""<div class="pp-verdict compact" style="background:{f_tint}; border-left:6px solid {f_color};">
+          <div class="big" style="color:{f_color};">{f_head}</div>
+          <div class="small" style="color:{NAVY};">{f_detail}</div>
+        </div>"""),
+    unsafe_allow_html=True,
+)
+
+# Chart: the profit "hill" across discounts, same styling as the lift chart.
+dcurve = pd.DataFrame({"disc_pct": [d_ * 100 for d_ in sweep.discounts], "profit": sweep.profits})
+dcurve["gain"] = dcurve.profit.clip(lower=0)
+dcurve["loss"] = dcurve.profit.clip(upper=0)
+dcurve["disc_label"] = [pct(d_) for d_ in sweep.discounts]
+
+dx_enc = alt.X(
+    "disc_pct:Q", title="Discount",
+    scale=alt.Scale(domain=[0, MAX_DISCOUNT * 100], nice=False),
+    axis=alt.Axis(values=list(range(0, int(MAX_DISCOUNT * 100) + 1, 10)),
+                  labelExpr="datum.value + '%'"),
+)
+# Leave headroom above and below the curve so the point labels always fit.
+_ys = sweep.profits + [0.0, res.incremental_profit]
+_span = (max(_ys) - min(_ys)) or 1.0
+d_ydomain = [min(_ys) - 0.12 * _span, max(_ys) + 0.15 * _span]
+d_layers = [
+    alt.Chart(inline(dcurve)).mark_area(color=GREEN, opacity=0.10).encode(
+        x=dx_enc, y=alt.Y("gain:Q", axis=alt.Axis(format="$,.0f", title="Profit vs. no promo"),
+                          scale=alt.Scale(domain=d_ydomain, nice=False))),
+    alt.Chart(inline(dcurve)).mark_area(color=RED, opacity=0.10).encode(x=dx_enc, y="loss:Q"),
+    alt.Chart(inline(pd.DataFrame({"y": [0]}))).mark_rule(color=MUTED, strokeDash=[4, 4]).encode(y="y:Q"),
+    alt.Chart(inline(dcurve)).mark_line(color=NAVY, strokeWidth=2.5).encode(
+        x=dx_enc, y="profit:Q",
+        tooltip=[alt.Tooltip("disc_label:N", title="Discount"),
+                 alt.Tooltip("profit:Q", title="Profit vs. no promo", format="$,.0f")]),
+]
+
+
+def marker(x_pct: float, y: float, label: str, color: str, filled: bool,
+           dx: int, dy: int, align: str) -> list:
+    """One labelled point: a dot (or ring) plus bold text offset from it."""
+    m = pd.DataFrame({"x": [x_pct], "y": [y], "label": [label]})
+    dot = alt.Chart(inline(m)).mark_point(size=150, filled=filled, opacity=1, color=color,
+                                  strokeWidth=2.5).encode(x="x:Q", y="y:Q")
+    txt = alt.Chart(inline(m)).mark_text(align=align, dx=dx, dy=dy, fontSize=13, fontWeight="bold",
+                                 color=color).encode(x="x:Q", y="y:Q", text="label:N")
+    return [dot, txt]
+
+
+same_point = abs(cur_disc - sweep.best_discount) < 0.005
+best_color = GREEN if sweep.any_profitable else MUTED
+best_word = "Best" if sweep.any_profitable else "Least loss"
+best_label = (f"{best_word} = your promo: {pct(sweep.best_discount)}" if same_point
+              else f"{best_word}: {pct(sweep.best_discount)}")
+# Best point: label above it. Your promo: label below it. Break-even: above-right.
+# Near the chart's left or right edge, the label leans inward so it isn't cut off.
+if sweep.best_discount < 0.05:
+    b_dx, b_align = -4, "left"
+elif sweep.best_discount > MAX_DISCOUNT - 0.05:
+    b_dx, b_align = 4, "right"
+else:
+    b_dx, b_align = 0, "center"
+# A winning point sits at the top of the hill, so its label goes above it. When nothing
+# wins, the curve is entirely below the dashed $0 line, so the label goes underneath.
+b_dy = -16 if sweep.any_profitable else 20
+d_layers += marker(sweep.best_discount * 100, sweep.best_profit, best_label, best_color,
+                   True, b_dx, b_dy, b_align)
+if not same_point and cur_disc <= MAX_DISCOUNT + 1e-9:
+    d_layers += marker(cur_disc * 100, res.incremental_profit, f"Your promo: {pct(cur_disc)}",
+                       NAVY, False, 0, 22, "center")
+if sweep.any_profitable and hi is not None and hi < MAX_DISCOUNT - 1e-9:
+    d_layers += marker(hi * 100, 0.0, f"Break-even: {pct(hi)}", ACCENT, True, 10, -12, "left")
+
+show_chart(
+    st,
+    alt.layer(*d_layers).properties(height=380)
+    .configure_axis(gridColor=GRID, labelColor=MUTED, titleColor=NAVY, domainColor=GRID,
+                    labelFontSize=12, titleFontSize=13)
+    .configure_view(strokeWidth=0),
+)
+notes = []
+if cur_disc > MAX_DISCOUNT + 1e-9:
+    notes.append(f"Your current promo ({pct(cur_disc)} off) is beyond the "
+                 f"{pct(MAX_DISCOUNT)} range shown.")
+nm = sweep.negative_margin_from
+if nm is not None and nm > 0:
+    notes.append(f"Above {pct(nm)} off, each unit sold at the promo price loses money.")
+if notes:
+    st.caption(" ".join(notes))
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +625,7 @@ bars_df = pd.DataFrame({
     "color": [ACCENT if k == best else "#B7C2D3" for k in names],
     "label": [signed_money(scen[k][1].incremental_profit) for k in names],
 })
-bars = alt.Chart(bars_df).mark_bar(cornerRadius=3, size=46).encode(
+bars = alt.Chart(inline(bars_df)).mark_bar(cornerRadius=3, size=46).encode(
     x=alt.X("promo:N", title=None, axis=alt.Axis(labelAngle=0)),
     y=alt.Y("profit:Q", title="Profit vs. no promo", axis=alt.Axis(format="$,.0f"),
             scale=alt.Scale(domain=[min(0, bars_df.profit.min() * 1.2), max(0, bars_df.profit.max() * 1.2)])),
@@ -467,19 +633,19 @@ bars = alt.Chart(bars_df).mark_bar(cornerRadius=3, size=46).encode(
     tooltip=[alt.Tooltip("promo:N"), alt.Tooltip("profit:Q", format="$,.0f", title="Profit vs. no promo")],
 )
 # Value labels: above positive bars, below negative ones (two layers, one per side).
-_text = alt.Chart(bars_df).encode(x="promo:N", y="profit:Q", text="label:N")
+_text = alt.Chart(inline(bars_df)).encode(x="promo:N", y="profit:Q", text="label:N")
 bar_text = (
     _text.mark_text(fontWeight="bold", fontSize=12, color=NAVY, dy=-10)
     .transform_filter(alt.datum.profit >= 0)
     + _text.mark_text(fontWeight="bold", fontSize=12, color=NAVY, dy=12)
     .transform_filter(alt.datum.profit < 0)
 )
-bar_zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color=MUTED).encode(y="y:Q")
-ccol.altair_chart(
+bar_zero = alt.Chart(inline(pd.DataFrame({"y": [0]}))).mark_rule(color=MUTED).encode(y="y:Q")
+show_chart(
+    ccol,
     (bars + bar_zero + bar_text).properties(height=320)
     .configure_axis(gridColor=GRID, labelColor=MUTED, titleColor=NAVY, domainColor=GRID)
     .configure_view(strokeWidth=0),
-    use_container_width=True,
 )
 
 
@@ -489,6 +655,21 @@ ccol.altair_chart(
 
 with st.expander("How this is calculated"):
     U = res.baseline_units_total
+    # Best-discount hill: profit(δ) = A·δ² + B·δ + C, so a = −A and b = B.
+    _A, _B, _ = discount_profit_curve(inp)
+    if -_A > 0:
+        _best_text = (
+            f"The top of the hill is at **δ\\* = b ÷ 2a**. With your numbers, a = {money(-_A)} "
+            f"and b = {money(_B)}, so the exact best discount is "
+            f"**{pct(sweep.exact_best_discount)}** (kept within {pct(0)} to {pct(MAX_DISCOUNT)}). "
+            f"The chart tests every 1% step and picks **{pct(sweep.best_discount)}**. "
+            f"The break-even discounts are where the hill crosses $0, found with the "
+            f"quadratic formula."
+        )
+    else:
+        _best_text = ("With your numbers, a = $0 (no elasticity or no baseline sales), so there "
+                      "is no hill: profit only falls as the discount grows, and the best "
+                      "discount is 0%.")
     # Profit lost per cannibalized unit: the user's number, or this product's own.
     k = inp.cannibalized_profit_per_unit
     if k is None:
@@ -525,6 +706,15 @@ from our other products (cannibalization). With your numbers, each extra unit ea
 {money(res.promo_profit_per_unit, True)} − {money(inp.post_promo_dip * res.regular_profit_per_unit, True)}
 − {money(inp.cannibalization * k, True)} = **{money(res.promo_profit_per_unit - inp.post_promo_dip * res.regular_profit_per_unit - inp.cannibalization * k, True)}**.
 If that is zero or negative, no lift can ever pay off.
+
+**Best discount.** Two things change in a straight line as the discount *δ* grows: the
+lift rises (lift = |e| × δ) and the promo profit per unit falls (ur − n × δ, where *n* =
+regular net price to brand = {money(res.regular_net_price, True)}). Profit vs. no promo
+multiplies the two, so it's a hill-shaped curve (a quadratic):
+
+> profit vs. no promo = −a·δ² + b·δ − F, with **a = U·|e|·n** and **b = U·[|e|·(ur·(1 − d) − c·k) − n]**
+
+{_best_text}
 
 **Limitations to keep in mind**
 - *Lift is a straight-line approximation.* Real shoppers don't respond linearly; deep

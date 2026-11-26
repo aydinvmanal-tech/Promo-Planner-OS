@@ -26,6 +26,9 @@ import pytest
 from promo_math import (
     PromoInputs,
     break_even_lift,
+    discount_profit_curve,
+    exact_best_discount,
+    find_best_discount,
     evaluate_promo,
     incremental_profit_at_lift,
     net_price,
@@ -227,3 +230,119 @@ def test_zero_baseline_units():
     assert r.baseline_profit == 0
     assert r.incremental_profit == pytest.approx(-100)  # you just pay the fixed cost
     assert r.break_even_lift is None
+
+
+# --- best discount finder ---------------------------------------------------
+#
+# Toy product with elasticity −4 (n = net price $7, ur = $4, U = 200 units):
+#   profit(δ) = A·δ² + B·δ + C
+#   A = −U·E·n            = −200 × 4 × 7          = −5,600
+#   B =  U·(E·ur − n)     =  200 × (4×4 − 7)      =  1,800
+#   C = −F                =  0
+#   Exact best δ* = 1,800 / 11,200 ≈ 16.07%  → best 1% step is 16%
+#   profit(16%) = −5,600×0.0256 + 1,800×0.16  = $144.64
+#     (check with the full model: price $8.40, net $5.88, profit/unit $2.88,
+#      lift 64% → 328 units × 2.88 = $944.64 − $800 baseline = $144.64)
+#   Break-even: δ(1,800 − 5,600δ) = 0  →  0% and 1,800/5,600 ≈ 32.14%
+#   Promo margin hits $0 at δ = ur/n = 4/7 ≈ 57.14%
+
+def test_best_discount_hand_checked():
+    r = find_best_discount(toy(elasticity=-4.0))
+    assert len(r.discounts) == 61 and r.discounts[0] == 0 and r.discounts[-1] == 0.6
+    assert r.best_discount == pytest.approx(0.16)
+    assert r.best_profit == pytest.approx(144.64)
+    assert r.exact_best_discount == pytest.approx(1800 / 11200)
+    assert r.any_profitable is True
+    assert r.break_even_low == 0.0
+    assert r.break_even_high == pytest.approx(1800 / 5600)
+    assert r.negative_margin_from == pytest.approx(4 / 7)
+
+
+def test_sweep_ignores_sidebar_discount():
+    a = find_best_discount(toy(elasticity=-4.0, discount=0.05))
+    b = find_best_discount(toy(elasticity=-4.0, discount=0.45))
+    assert a.profits == b.profits
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"elasticity": -4.0},
+        {"elasticity": -3.0, "fixed_cost": 50, "post_promo_dip": 0.2},
+        {"elasticity": -5.0, "cannibalization": 0.25, "retailer_margin": 0.15},
+        {"elasticity": -2.5, "cannibalization": 0.1, "cannibalized_profit_per_unit": 6.0,
+         "weeks": 5, "unit_cost": 2.0},
+    ],
+)
+def test_grid_matches_analytic_optimum(overrides):
+    inp = toy(**overrides)
+    r = find_best_discount(inp)
+    # 1) The 1%-step sweep lands within 1 percentage point of the exact optimum.
+    assert abs(r.best_discount - exact_best_discount(inp)) <= 0.01
+    # 2) The quadratic formula agrees with the full model at every grid point.
+    A, B, C = discount_profit_curve(inp)
+    for dsc, profit in zip(r.discounts, r.profits):
+        assert A * dsc ** 2 + B * dsc + C == pytest.approx(profit, abs=1e-6)
+
+
+def test_fixed_cost_narrows_the_profitable_range():
+    # F = $100: −5,600δ² + 1,800δ − 100 = 0  →  δ = (1,800 ± 1,000) / 11,200
+    #   = 1/14 ≈ 7.14% and 25%. Small discounts can't cover the fixed cost either.
+    r = find_best_discount(toy(elasticity=-4.0, fixed_cost=100))
+    assert r.any_profitable is True
+    assert r.break_even_low == pytest.approx(1 / 14)
+    assert r.break_even_high == pytest.approx(0.25)
+
+
+def test_fixed_cost_makes_every_discount_unprofitable():
+    # The hill peaks at $144.64; a $200 fixed cost sinks the whole curve.
+    r = find_best_discount(toy(elasticity=-4.0, fixed_cost=200))
+    assert r.any_profitable is False
+    assert r.best_profit == pytest.approx(144.64 - 200)
+    assert r.break_even_low is None and r.break_even_high is None
+
+
+def test_zero_elasticity():
+    # No one reacts to price: every discount just gives money away.
+    # profit(δ) = −U·n·δ − F → best is 0%, worth exactly −F.
+    r = find_best_discount(toy(elasticity=0.0, fixed_cost=50))
+    assert r.best_discount == 0.0
+    assert r.best_profit == pytest.approx(-50)
+    assert r.any_profitable is False
+    assert exact_best_discount(toy(elasticity=0.0)) == 0.0
+
+
+def test_negative_margin_at_high_discounts():
+    # Cost $4.50 → ur = $2.50; margin turns negative at 2.5/7 ≈ 35.7% off.
+    # Every discount past that point loses money and keeps getting worse.
+    r = find_best_discount(toy(elasticity=-4.0, unit_cost=4.5))
+    assert r.negative_margin_from == pytest.approx(2.5 / 7)
+    tail = [p for dsc, p in zip(r.discounts, r.profits) if dsc > 2.5 / 7]
+    assert all(p < 0 for p in tail)
+    assert all(b < a for a, b in zip(tail, tail[1:]))
+
+
+def test_already_unprofitable_product():
+    # Cost above net price: margin is negative before any discount.
+    r = find_best_discount(toy(elasticity=-4.0, unit_cost=8.0))
+    assert r.negative_margin_from == 0.0
+    assert r.any_profitable is False
+
+
+def test_every_discount_in_range_profitable():
+    # Elasticity −5, zero cost: hill crosses $0 at 80%, beyond the 60% range.
+    r = find_best_discount(toy(elasticity=-5.0, unit_cost=0.0))
+    assert r.break_even_high == pytest.approx(0.6)
+
+
+def test_cannibalization_lowers_best_discount():
+    # c = 25%: B = 200 × (4 × (4 − 0.25×4) − 7) = 1,000 → δ* = 1,000/11,200 ≈ 8.9%
+    base = exact_best_discount(toy(elasticity=-4.0))
+    cann = exact_best_discount(toy(elasticity=-4.0, cannibalization=0.25))
+    assert cann == pytest.approx(1000 / 11200)
+    assert cann < base
+
+
+def test_more_elastic_raises_best_discount():
+    best = [exact_best_discount(toy(elasticity=e)) for e in (-2.0, -3.0, -4.0, -5.0)]
+    assert best == sorted(best) and best[0] < best[-1]

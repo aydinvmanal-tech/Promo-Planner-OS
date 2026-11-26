@@ -14,8 +14,9 @@ Conventions used everywhere in this file
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Optional
+import math
+from dataclasses import dataclass, replace
+from typing import List, Optional
 
 
 # ---------------------------------------------------------------------------
@@ -225,4 +226,149 @@ def evaluate_promo(inp: PromoInputs) -> PromoResult:
         incremental_profit=promo_profit - baseline_profit,
         break_even_lift=break_even_lift(inp),
         negative_promo_margin=up < 0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Best discount finder
+# ---------------------------------------------------------------------------
+# Question: holding everything else fixed, which discount earns the most
+# profit vs. no promo?
+#
+# The chart uses a simple sweep: try 0%, 1%, 2%, ... 60% and run the EXISTING
+# profit function at each one. No new profit math.
+#
+# Because lift is a straight line in the discount (lift = |e| × discount),
+# profit turns out to be a quadratic, a "hill", in the discount. Writing it
+# out gives an exact formula for the top of the hill and for where the hill
+# crosses $0. That exact version gives the precise break-even discounts and
+# double-checks the sweep in the tests.
+
+MAX_DISCOUNT = 0.60   # the finder sweeps 0% … 60%
+DISCOUNT_STEP = 0.01  # in 1% steps
+
+
+@dataclass(frozen=True)
+class DiscountSweep:
+    """Everything the 'What discount should we run?' section needs."""
+
+    discounts: List[float]               # 0.00, 0.01, … 0.60
+    profits: List[float]                 # profit vs. no promo at each discount
+    best_discount: float                 # grid discount with the highest profit
+    best_profit: float                   # that profit
+    any_profitable: bool                 # does any discount beat running no promo?
+    break_even_low: Optional[float]      # lowest discount that breaks even (None if none)
+    break_even_high: Optional[float]     # highest discount that breaks even (None if none)
+    exact_best_discount: float           # the exact top of the hill (from the formula)
+    negative_margin_from: Optional[float]  # discount at which each unit starts losing money
+
+
+def discount_profit_curve(inp: PromoInputs) -> tuple:
+    """Profit vs. no promo, written as a quadratic in the discount δ:
+
+        profit(δ) = A·δ² + B·δ + C
+
+    Start from the same pieces as break_even_lift (U, ur, d, c, k, F), with
+    n = regular net price and E = |elasticity|. Two facts do the work:
+
+        lift L      = E·δ               (more discount → more extra units)
+        promo profit/unit = ur − n·δ    (each 1% off costs n/100 per unit)
+
+    Substitute both into  U(1+L)·up − F − d·U·L·ur − c·U·L·k − U·ur  and
+    collect terms:
+
+        A = −U·E·n                       (discount also given on the extra units)
+        B =  U·[E·(ur·(1 − d) − c·k) − n] (extra units earned − discount on base units)
+        C = −F
+
+    Returns (A, B, C). Tests check this matches the full model at many discounts.
+    """
+    ur, _, k = _unit_profits(inp)
+    n = net_price(inp.regular_price, inp.retailer_margin)
+    E = -inp.elasticity
+    U = inp.baseline_units * inp.weeks
+    A = -U * E * n
+    B = U * (E * (ur * (1 - inp.post_promo_dip) - inp.cannibalization * k) - n)
+    C = -inp.fixed_cost
+    return A, B, C
+
+
+def exact_best_discount(inp: PromoInputs, max_discount: float = MAX_DISCOUNT) -> float:
+    """Top of the hill: profit'(δ) = 2Aδ + B = 0  →  δ* = −B / (2A), kept in [0, max].
+
+    If A = 0 (no elasticity or no baseline sales), the "hill" is a straight line:
+    the best discount is then whichever end of the range is higher.
+    """
+    A, B, _ = discount_profit_curve(inp)
+    if A < 0:
+        return min(max(-B / (2 * A), 0.0), max_discount)
+    return max_discount if B > 0 else 0.0
+
+
+def _break_even_discounts(inp: PromoInputs, max_discount: float) -> tuple:
+    """Lowest and highest discount in [0, max] where profit vs. no promo ≥ 0.
+
+    Solves A·δ² + B·δ + C = 0 with the quadratic formula. Only meaningful when
+    some discount is profitable (the caller checks), so the roots exist.
+    """
+    A, B, C = discount_profit_curve(inp)
+    if A < 0:
+        disc = B * B - 4 * A * C
+        if disc < 0:
+            return None, None
+        r1 = (-B + math.sqrt(disc)) / (2 * A)
+        r2 = (-B - math.sqrt(disc)) / (2 * A)
+        lo, hi = min(r1, r2), max(r1, r2)
+    elif B != 0:                       # straight line: one crossing
+        root = -C / B
+        lo, hi = (root, math.inf) if B > 0 else (-math.inf, root)
+    else:                              # flat line
+        return None, None
+    # (0.0 if … avoids returning −0.0, which would display as "−0.0%")
+    return (0.0 if lo <= 0 else lo), min(hi, max_discount)
+
+
+def find_best_discount(
+    inp: PromoInputs,
+    max_discount: float = MAX_DISCOUNT,
+    step: float = DISCOUNT_STEP,
+) -> DiscountSweep:
+    """Sweep the discount from 0 to max_discount, holding every other input fixed.
+
+    Each point reuses the existing model: projected_lift() for the lift, then
+    incremental_profit_at_lift() for the profit. inp.discount itself is ignored.
+    """
+    n_steps = int(round(max_discount / step))
+    discounts = [round(i * step, 10) for i in range(n_steps + 1)]
+    profits = []
+    for dsc in discounts:
+        at = replace(inp, discount=dsc)
+        profits.append(incremental_profit_at_lift(at, projected_lift(at.elasticity, dsc)))
+
+    # max() keeps the FIRST maximum, so ties go to the smaller discount.
+    best_i = max(range(len(discounts)), key=lambda i: profits[i])
+    best_profit = profits[best_i]
+    any_profitable = best_profit > 0
+
+    lo, hi = (None, None)
+    if any_profitable:
+        lo, hi = _break_even_discounts(inp, max_discount)
+
+    # Promo profit/unit = ur − n·δ hits zero at δ = ur / n.
+    ur, _, _ = _unit_profits(inp)
+    n = net_price(inp.regular_price, inp.retailer_margin)
+    neg_from = None
+    if n > 0 and ur / n <= max_discount:
+        neg_from = max(ur / n, 0.0)
+
+    return DiscountSweep(
+        discounts=discounts,
+        profits=profits,
+        best_discount=discounts[best_i],
+        best_profit=best_profit,
+        any_profitable=any_profitable,
+        break_even_low=lo,
+        break_even_high=hi,
+        exact_best_discount=exact_best_discount(inp, max_discount),
+        negative_margin_from=neg_from,
     )

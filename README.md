@@ -16,9 +16,13 @@ how big the sales lift would need to be to break even.
 3. **"What if" chart.** Profit vs. no promo for any actual lift from 0% to 150%, with
    the break-even and projected points marked. This is useful when you don't fully
    trust the elasticity number.
-4. **Compare promos.** Set up 2–3 deals (A/B/C) side by side. The best one (or the
+4. **Best discount finder.** Tries every discount from 0% to 60% with everything else
+   held fixed. It names the most profitable discount and the point where discounts
+   start losing money, and shows where your current promo sits on the curve. If no
+   discount beats running no promo, it says so.
+5. **Compare promos.** Set up 2–3 deals (A/B/C) side by side. The best one (or the
    least bad) is highlighted.
-5. **How this is calculated.** Every formula, with your current numbers plugged in.
+6. **How this is calculated.** Every formula, with your current numbers plugged in.
 
 ## How to run
 
@@ -105,6 +109,24 @@ The top of the fraction is the money you **give away**: the discount on units yo
 have sold anyway, plus fixed costs. The bottom is what each extra unit **earns back**
 after the dip and cannibalization take their share.
 If the bottom is zero or negative, no lift can ever pay off, and the app says so.
+
+**8. Best discount.** A bigger discount does two things at once. It brings in more
+extra units (lift = |elasticity| × discount), and it shrinks the profit on *every*
+unit, including the ones you'd have sold anyway. Multiply those together and profit
+vs. no promo traces a **hill**:
+
+```
+profit vs. no promo = −a·δ² + b·δ − F
+
+δ = discount                      n = regular net price per unit
+a = U × |e| × n                   b = U × [ |e| × (ur × (1 − d) − c × k) − n ]
+```
+
+The top of the hill is at **δ\* = b ÷ 2a**. The app tries every 1% step from 0% to 60%
+using the same profit formula as everything else, picks the highest point, and uses
+the exact formula to find where the hill crosses $0. Those crossings are the lowest
+and highest discounts that still break even. If *b* is zero or negative, the hill
+never rises: every discount loses money, and the best choice is not to discount.
 
 ## Limitations
 
